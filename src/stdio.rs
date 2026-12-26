@@ -4,11 +4,12 @@ use std::sync::Mutex;
 
 use crate::envelope::Envelope;
 use crate::error::TransportError;
-use crate::transport::Transport;
+use crate::transport::{Transport, MAX_MESSAGE_BYTES};
 
 /// Stdio-based transport using length-prefixed JSON frames.
 ///
 /// Each message on the wire is: 4-byte LE length + JSON payload.
+/// Reads block: [`Transport::poll`] does not support a timeout here.
 pub struct StdioTransport {
     reader: Mutex<BufReader<Box<dyn Read + Send>>>,
     writer: Mutex<Box<dyn Write + Send>>,
@@ -58,6 +59,11 @@ impl StdioTransport {
     }
 
     fn write_frame(&self, data: &[u8]) -> Result<(), TransportError> {
+        if data.len() > MAX_MESSAGE_BYTES {
+            return Err(TransportError::Serialization(format!(
+                "message is longer than {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
         let len = data.len() as u32;
         let mut writer = self.writer.lock().unwrap();
         writer
@@ -74,20 +80,32 @@ impl StdioTransport {
 
     fn read_frame(&self) -> Result<Option<Vec<u8>>, TransportError> {
         let mut reader = self.reader.lock().unwrap();
-        let mut len_buf = [0u8; 4];
-        match reader.read_exact(&mut len_buf) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) => return Err(TransportError::Io(e.to_string())),
+        let io_err = |e: io::Error| TransportError::Io(e.to_string());
+        let mut header = Vec::with_capacity(4);
+        match (&mut *reader).take(4).read_to_end(&mut header) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+            Err(e) => return Err(io_err(e)),
         }
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 {
-            return Ok(Some(Vec::new()));
+        let header: [u8; 4] = match header.len() {
+            0 => return Ok(None),
+            4 => [header[0], header[1], header[2], header[3]],
+            _ => return Err(TransportError::Io("stream ended inside a frame".into())),
+        };
+        let len = u32::from_le_bytes(header) as u64;
+        let mut body = (&mut *reader).take(len);
+        if len > MAX_MESSAGE_BYTES as u64 {
+            // Discard it, so that the next frame can still be read.
+            io::copy(&mut body, &mut io::sink()).map_err(io_err)?;
+            return Err(TransportError::Serialization(format!(
+                "frame of {len} bytes is longer than {MAX_MESSAGE_BYTES}; skipped"
+            )));
         }
-        let mut payload = vec![0u8; len];
-        reader
-            .read_exact(&mut payload)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let mut payload = Vec::new();
+        body.read_to_end(&mut payload).map_err(io_err)?;
+        if payload.len() as u64 != len {
+            return Err(TransportError::Io("stream ended inside a frame".into()));
+        }
         Ok(Some(payload))
     }
 }
@@ -117,8 +135,7 @@ impl Transport for StdioTransport {
     }
 
     fn poll(&self, _timeout_ms: u64) -> Result<Option<Envelope>, TransportError> {
-        // For stdio, we can't easily do non-blocking I/O in a portable way.
-        // In production, you'd use async I/O. For now, just try to receive.
+        // A timeout is not supported: this blocks like `receive`.
         self.receive()
     }
 

@@ -30,12 +30,23 @@ impl TransportRouter {
     /// Broadcast (`"*"`) sends to all connected shells except the sender.
     pub fn route(&self, envelope: &Envelope) -> Result<(), TransportError> {
         if envelope.is_broadcast() {
+            let mut failed = Vec::new();
             for (shell_id, transport) in &self.transports {
                 if *shell_id != envelope.from_shell && transport.is_connected() {
-                    transport.send(envelope)?;
+                    if let Err(e) = transport.send(envelope) {
+                        failed.push(format!("'{shell_id}': {e}"));
+                    }
                 }
             }
-            Ok(())
+            if failed.is_empty() {
+                Ok(())
+            } else {
+                failed.sort();
+                Err(TransportError::Io(format!(
+                    "broadcast not delivered to {}",
+                    failed.join(", ")
+                )))
+            }
         } else {
             match self.transports.get(&envelope.to_shell) {
                 Some(transport) => transport.send(envelope),
@@ -52,28 +63,23 @@ impl TransportRouter {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<(String, Envelope)>, TransportError> {
-        // First pass: quick check all transports
-        for (shell_id, transport) in &self.transports {
-            if let Some(envelope) = transport.receive()? {
-                return Ok(Some((shell_id.clone(), envelope)));
-            }
-        }
-        if timeout_ms == 0 {
-            return Ok(None);
-        }
-
-        // Poll with timeout
         let start = std::time::Instant::now();
-        let interval = std::time::Duration::from_millis(50);
-        while start.elapsed().as_millis() < timeout_ms as u128 {
-            std::thread::sleep(interval);
+        let timeout = std::time::Duration::from_millis(timeout_ms);
+        loop {
             for (shell_id, transport) in &self.transports {
+                if !transport.is_connected() {
+                    continue;
+                }
                 if let Some(envelope) = transport.receive()? {
                     return Ok(Some((shell_id.clone(), envelope)));
                 }
             }
+            let left = timeout.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
         }
-        Ok(None)
     }
 
     /// Get the list of currently connected shell IDs.

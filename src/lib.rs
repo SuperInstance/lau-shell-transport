@@ -16,4 +16,4 @@ pub use message_type::MessageType;
 pub use priority::Priority;
 pub use router::TransportRouter;
 pub use stdio::StdioTransport;
-pub use transport::Transport;
+pub use transport::{Transport, MAX_MESSAGE_BYTES};

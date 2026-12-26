@@ -1,172 +1,228 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::envelope::Envelope;
 use crate::error::TransportError;
-use crate::transport::Transport;
+use crate::transport::{Transport, MAX_MESSAGE_BYTES};
 
 /// File-based transport using JSONL files with flock for concurrency safety.
+///
+/// The read position is kept in memory only: a new `FileTransport` on an existing
+/// inbox starts at the beginning and delivers the old messages again. To resume,
+/// save [`cursor_pos`](Self::cursor_pos) and pass it to [`set_cursor`](Self::set_cursor).
 pub struct FileTransport {
     inbox_path: PathBuf,
     outbox_path: PathBuf,
-    cursor: Mutex<u64>,
+    cursor: Mutex<Cursor>,
     connected: AtomicBool,
+}
+
+#[derive(Default)]
+struct Cursor {
+    pos: u64,
+    /// Inside a line that was already refused for its length.
+    skipping: bool,
+}
+
+fn io_err(e: std::io::Error) -> TransportError {
+    TransportError::Io(e.to_string())
+}
+
+/// Lock with flock(2) on Unix. The lock is released when the file is closed.
+fn lock(_file: &File, _exclusive: bool) -> Result<(), TransportError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let op = if _exclusive {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        if unsafe { libc::flock(_file.as_raw_fd(), op) } == -1 {
+            return Err(TransportError::FileLockFailed(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl FileTransport {
     /// Create a new file transport. Auto-creates directories and files.
+    /// Both paths must name regular files.
     pub fn new(inbox_path: PathBuf, outbox_path: PathBuf) -> Result<Self, TransportError> {
-        if let Some(parent) = inbox_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| TransportError::Io(e.to_string()))?;
+        for path in [&inbox_path, &outbox_path] {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(io_err)?;
+            }
+            // Ensure files exist
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(io_err)?;
+            if !file.metadata().map_err(io_err)?.is_file() {
+                return Err(TransportError::Io(format!(
+                    "{} is not a regular file",
+                    path.display()
+                )));
+            }
         }
-        if let Some(parent) = outbox_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| TransportError::Io(e.to_string()))?;
-        }
-        // Ensure files exist
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&inbox_path)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&outbox_path)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
 
         Ok(Self {
             inbox_path,
             outbox_path,
-            cursor: Mutex::new(0),
+            cursor: Mutex::default(),
             connected: AtomicBool::new(true),
         })
     }
 
-    /// Mark all current inbox messages as consumed by advancing the cursor.
+    /// Mark all complete messages now in the inbox as consumed. A line still
+    /// being written (no newline yet) is kept.
     pub fn flush_inbox(&self) -> Result<(), TransportError> {
         if !self.connected.load(Ordering::SeqCst) {
             return Err(TransportError::Disconnected);
         }
-        let metadata =
-            std::fs::metadata(&self.inbox_path).map_err(|e| TransportError::Io(e.to_string()))?;
-        *self.cursor.lock().unwrap() = metadata.len();
+        let mut cursor = self.cursor.lock().unwrap();
+        let mut file = File::open(&self.inbox_path).map_err(io_err)?;
+        lock(&file, false)?;
+        let mut end = file.metadata().map_err(io_err)?.len();
+        let mut buf = [0u8; 4096];
+        while end > 0 {
+            let start = end.saturating_sub(buf.len() as u64);
+            let chunk = &mut buf[..(end - start) as usize];
+            file.seek(SeekFrom::Start(start)).map_err(io_err)?;
+            file.read_exact(chunk).map_err(io_err)?;
+            if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
+                end = start + i as u64 + 1;
+                break;
+            }
+            end = start;
+        }
+        *cursor = Cursor {
+            pos: end,
+            skipping: false,
+        };
         Ok(())
     }
 
     /// Get the current cursor position (bytes read from inbox).
     pub fn cursor_pos(&self) -> u64 {
-        *self.cursor.lock().unwrap()
+        self.cursor.lock().unwrap().pos
     }
 
+    /// Set the read position, for example one saved from [`cursor_pos`](Self::cursor_pos)
+    /// before a restart. It should be the start of a line.
+    pub fn set_cursor(&self, pos: u64) {
+        *self.cursor.lock().unwrap() = Cursor {
+            pos,
+            skipping: false,
+        };
+    }
+
+    /// The next non-blank complete line. A refused line is consumed and returned as an error.
     fn read_new_line(&self) -> Result<Option<String>, TransportError> {
-        let file = File::open(&self.inbox_path).map_err(|e| TransportError::Io(e.to_string()))?;
-
-        // Acquire shared lock
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            if unsafe { libc::flock(fd, libc::LOCK_SH) } == -1 {
-                return Err(TransportError::FileLockFailed(
-                    std::io::Error::last_os_error().to_string(),
-                ));
-            }
-        }
-
         let mut cursor = self.cursor.lock().unwrap();
+        let file = File::open(&self.inbox_path).map_err(io_err)?;
+        lock(&file, false)?;
+        let len = file.metadata().map_err(io_err)?.len();
+        if len < cursor.pos {
+            let old = cursor.pos;
+            *cursor = Cursor::default();
+            return Err(TransportError::Io(format!(
+                "inbox shrank from at least {old} to {len} bytes; reading again from the start"
+            )));
+        }
         let mut reader = BufReader::new(file);
-        reader
-            .seek(SeekFrom::Start(*cursor))
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        reader.seek(SeekFrom::Start(cursor.pos)).map_err(io_err)?;
+        // Stop at the length seen above, so a busy writer cannot keep this loop going.
+        let mut reader = reader.take(len - cursor.pos);
 
-        let mut buf = String::new();
-        let mut line = None;
+        let mut buf = Vec::new();
         loop {
             buf.clear();
-            let n = reader
-                .read_line(&mut buf)
-                .map_err(|e| TransportError::Io(e.to_string()))?;
+            // One byte more than the limit, for the newline.
+            let n = (&mut reader)
+                .take(MAX_MESSAGE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut buf)
+                .map_err(io_err)?;
             if n == 0 {
-                break;
+                return Ok(None);
             }
-            let trimmed = buf.trim().to_string();
-            if !trimmed.is_empty() {
-                line = Some(trimmed);
-                break;
+            let start = cursor.pos;
+            let complete = buf.last() == Some(&b'\n');
+            if cursor.skipping {
+                cursor.pos += n as u64;
+                cursor.skipping = !complete;
+                continue;
+            }
+            if !complete {
+                if n <= MAX_MESSAGE_BYTES {
+                    return Ok(None); // Not finished yet: leave it.
+                }
+                cursor.pos += n as u64;
+                cursor.skipping = true;
+                return Err(TransportError::Serialization(format!(
+                    "inbox line at byte {start} is longer than {MAX_MESSAGE_BYTES} bytes; skipped"
+                )));
+            }
+            cursor.pos += n as u64;
+            match std::str::from_utf8(&buf) {
+                Ok(s) if s.trim().is_empty() => {}
+                Ok(s) => return Ok(Some(s.trim().to_string())),
+                Err(_) => {
+                    return Err(TransportError::Serialization(format!(
+                        "inbox line at byte {start} is not UTF-8; skipped"
+                    )))
+                }
             }
         }
-
-        *cursor = reader
-            .stream_position()
-            .map_err(|e| TransportError::Io(e.to_string()))?;
-
-        // Release shared lock
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = reader.get_ref().as_raw_fd();
-            unsafe { libc::flock(fd, libc::LOCK_UN) };
-        }
-
-        Ok(line)
     }
 }
-
-// File locking helpers using flock(2) on Unix.
 
 impl Transport for FileTransport {
     fn send(&self, envelope: &Envelope) -> Result<(), TransportError> {
         if !self.connected.load(Ordering::SeqCst) {
             return Err(TransportError::Disconnected);
         }
+        let mut line = envelope.to_json()?.into_bytes();
+        if line.len() > MAX_MESSAGE_BYTES {
+            return Err(TransportError::Serialization(format!(
+                "message is longer than {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
+        line.push(b'\n');
         let mut file = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.outbox_path)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+            .map_err(io_err)?;
+        lock(&file, true)?;
 
-        // Exclusive lock for writing
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            let result = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if result == -1 {
-                return Err(TransportError::FileLockFailed(
-                    std::io::Error::last_os_error().to_string(),
-                ));
+        // A writer that died mid-line must not swallow this message.
+        if file.metadata().map_err(io_err)?.len() > 0 {
+            let mut last = [0u8; 1];
+            file.seek(SeekFrom::End(-1)).map_err(io_err)?;
+            file.read_exact(&mut last).map_err(io_err)?;
+            if last != *b"\n" {
+                line.insert(0, b'\n');
             }
         }
-
-        let json = envelope.to_json()?;
-        let result = writeln!(file, "{json}").map_err(|e| TransportError::Io(e.to_string()));
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let fd = file.as_raw_fd();
-            unsafe { libc::flock(fd, libc::LOCK_UN) };
-        }
-
-        result
+        file.write_all(&line).map_err(io_err)
     }
 
     fn receive(&self) -> Result<Option<Envelope>, TransportError> {
         if !self.connected.load(Ordering::SeqCst) {
             return Err(TransportError::Disconnected);
         }
-        let line = self.read_new_line()?;
-        if let Some(l) = line {
-            if let Ok(envelope) = Envelope::from_json(&l) {
-                return Ok(Some(envelope));
-            }
-            // Malformed line was consumed; try again for next valid line
-            return self.receive();
+        match self.read_new_line()? {
+            Some(line) => Envelope::from_json(&line).map(Some),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     fn poll(&self, timeout_ms: u64) -> Result<Option<Envelope>, TransportError> {
@@ -359,7 +415,8 @@ mod tests {
         std::fs::write(&inbox, contents).unwrap();
 
         let t = FileTransport::new(inbox, outbox).unwrap();
-        // First receive skips malformed, gets valid
+        // The malformed line is reported, then the valid one arrives.
+        assert!(t.receive().is_err());
         let r = t.receive().unwrap().unwrap();
         assert_eq!(r.from_shell, "a");
         assert!(t.receive().unwrap().is_none());

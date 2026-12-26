@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use crate::envelope::Envelope;
 use crate::error::TransportError;
@@ -10,6 +11,7 @@ pub struct MemoryTransport {
     label: String,
     connected: Mutex<bool>,
     inbox: Mutex<VecDeque<Envelope>>,
+    arrived: Condvar,
     outbox: Mutex<VecDeque<Envelope>>,
 }
 
@@ -19,6 +21,7 @@ impl MemoryTransport {
             label: label.into(),
             connected: Mutex::new(true),
             inbox: Mutex::new(VecDeque::new()),
+            arrived: Condvar::new(),
             outbox: Mutex::new(VecDeque::new()),
         }
     }
@@ -26,6 +29,7 @@ impl MemoryTransport {
     /// Manually inject an envelope into the inbox (for testing).
     pub fn inject(&self, envelope: Envelope) {
         self.inbox.lock().unwrap().push_back(envelope);
+        self.arrived.notify_one();
     }
 
     /// Drain everything that was sent (for assertions).
@@ -69,18 +73,12 @@ impl Transport for MemoryTransport {
         if !*self.connected.lock().unwrap() {
             return Err(TransportError::Disconnected);
         }
-        // Check immediately; for memory transport we don't actually wait.
-        let result = self.inbox.lock().unwrap().pop_front();
-        if result.is_some() {
-            return Ok(result);
-        }
-        // If nothing and timeout is 0, return None immediately.
-        if timeout_ms == 0 {
-            return Ok(None);
-        }
-        // For a real timeout we'd sleep, but for tests just return None.
-        // A more sophisticated implementation could use condvar, but that's overkill for testing.
-        Ok(self.inbox.lock().unwrap().pop_front())
+        let inbox = self.inbox.lock().unwrap();
+        let (mut inbox, _) = self
+            .arrived
+            .wait_timeout_while(inbox, Duration::from_millis(timeout_ms), |q| q.is_empty())
+            .unwrap();
+        Ok(inbox.pop_front())
     }
 
     fn close(&mut self) -> Result<(), TransportError> {

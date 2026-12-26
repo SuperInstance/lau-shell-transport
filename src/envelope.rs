@@ -77,7 +77,7 @@ impl Envelope {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64;
-                now > self.timestamp + ttl
+                now > self.timestamp.saturating_add(ttl)
             }
         }
     }
