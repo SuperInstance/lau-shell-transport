@@ -107,8 +107,8 @@ impl Transport for StdioTransport {
         }
         match self.read_frame()? {
             Some(data) => {
-                let json =
-                    String::from_utf8(data).map_err(|e| TransportError::Serialization(e.to_string()))?;
+                let json = String::from_utf8(data)
+                    .map_err(|e| TransportError::Serialization(e.to_string()))?;
                 let envelope = Envelope::from_json(&json)?;
                 Ok(Some(envelope))
             }
@@ -235,8 +235,7 @@ mod tests {
     #[test]
     fn close_disconnects() {
         let (reader, writer) = shared_buf::pair();
-        let mut t =
-            StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
+        let mut t = StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
         assert!(t.is_connected());
         t.close().unwrap();
         assert!(!t.is_connected());
@@ -245,8 +244,7 @@ mod tests {
     #[test]
     fn send_after_close_fails() {
         let (reader, writer) = shared_buf::pair();
-        let mut t =
-            StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
+        let mut t = StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
         t.close().unwrap();
         assert!(matches!(
             t.send(&test_env("a", "b")),
@@ -277,8 +275,7 @@ mod tests {
     #[test]
     fn empty_payload_frame() {
         let (reader, writer) = shared_buf::pair();
-        let transport =
-            StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
+        let transport = StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
 
         // Send a message with empty payload
         let e = Envelope::new("a", "b", MessageType::Heartbeat, "");
@@ -290,8 +287,7 @@ mod tests {
     #[test]
     fn large_payload() {
         let (reader, writer) = shared_buf::pair();
-        let transport =
-            StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
+        let transport = StdioTransport::with_endpoint(Box::new(reader), Box::new(writer), "test");
 
         let big_payload = "x".repeat(10_000);
         let e = Envelope::new("a", "b", MessageType::Task, &big_payload);

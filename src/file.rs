@@ -50,8 +50,8 @@ impl FileTransport {
         if !self.connected.load(Ordering::SeqCst) {
             return Err(TransportError::Disconnected);
         }
-        let metadata = std::fs::metadata(&self.inbox_path)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let metadata =
+            std::fs::metadata(&self.inbox_path).map_err(|e| TransportError::Io(e.to_string()))?;
         *self.cursor.lock().unwrap() = metadata.len();
         Ok(())
     }
@@ -306,7 +306,10 @@ mod tests {
         let (_dir, inbox, outbox) = setup();
         let mut t = FileTransport::new(inbox, outbox).unwrap();
         t.close().unwrap();
-        assert!(matches!(t.send(&test_env("a", "b")), Err(TransportError::Disconnected)));
+        assert!(matches!(
+            t.send(&test_env("a", "b")),
+            Err(TransportError::Disconnected)
+        ));
     }
 
     #[test]

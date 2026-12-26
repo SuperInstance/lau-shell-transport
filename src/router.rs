@@ -48,7 +48,10 @@ impl TransportRouter {
     }
 
     /// Poll all transports and return the first available message with its source shell ID.
-    pub fn receive_any(&self, timeout_ms: u64) -> Result<Option<(String, Envelope)>, TransportError> {
+    pub fn receive_any(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<Option<(String, Envelope)>, TransportError> {
         // First pass: quick check all transports
         for (shell_id, transport) in &self.transports {
             if let Some(envelope) = transport.receive()? {
