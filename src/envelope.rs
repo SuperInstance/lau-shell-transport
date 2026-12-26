@@ -28,7 +28,12 @@ pub struct Envelope {
 
 impl Envelope {
     /// Create a new envelope with sensible defaults.
-    pub fn new(from_shell: impl Into<String>, to_shell: impl Into<String>, msg_type: MessageType, payload: impl Into<String>) -> Self {
+    pub fn new(
+        from_shell: impl Into<String>,
+        to_shell: impl Into<String>,
+        msg_type: MessageType,
+        payload: impl Into<String>,
+    ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             from_shell: from_shell.into(),
@@ -72,7 +77,7 @@ impl Envelope {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64;
-                now > self.timestamp + ttl
+                now > self.timestamp.saturating_add(ttl)
             }
         }
     }
@@ -84,12 +89,14 @@ impl Envelope {
 
     /// Serialize to JSON string.
     pub fn to_json(&self) -> Result<String, crate::error::TransportError> {
-        serde_json::to_string(self).map_err(|e| crate::error::TransportError::Serialization(e.to_string()))
+        serde_json::to_string(self)
+            .map_err(|e| crate::error::TransportError::Serialization(e.to_string()))
     }
 
     /// Deserialize from JSON string.
     pub fn from_json(json: &str) -> Result<Self, crate::error::TransportError> {
-        serde_json::from_str(json).map_err(|e| crate::error::TransportError::Serialization(e.to_string()))
+        serde_json::from_str(json)
+            .map_err(|e| crate::error::TransportError::Serialization(e.to_string()))
     }
 }
 
@@ -99,7 +106,12 @@ mod tests {
 
     #[test]
     fn new_envelope_has_defaults() {
-        let e = Envelope::new("shell-a", "shell-b", MessageType::Task, r#"{"action":"run"}"#);
+        let e = Envelope::new(
+            "shell-a",
+            "shell-b",
+            MessageType::Task,
+            r#"{"action":"run"}"#,
+        );
         assert!(!e.id.is_empty());
         assert_eq!(e.from_shell, "shell-a");
         assert_eq!(e.to_shell, "shell-b");

@@ -1,10 +1,11 @@
 [package]
 name = "lau-shell-transport"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "Transport layer for inter-shell communication — message passing via files, stdio, and memory"
 license = "MIT"
 repository = "https://github.com/SuperInstance/lau-shell-transport"
+exclude = ["AGENT.md", "CLAUDE.md", "memory/", ".github/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

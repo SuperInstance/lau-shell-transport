@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 /// Message priority levels. Implements `Ord` so higher-priority messages sort first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord, Default,
+)]
 pub enum Priority {
     Background = 0,
     Low = 1,

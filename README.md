@@ -2,7 +2,7 @@
 
 **Transport layer for inter-shell communication — message passing via files, stdio, and memory.**
 
-A Rust library providing a unified `Transport` trait and three concrete implementations (in-memory, stdio, file-based) for routing structured `Envelope` messages between shell instances. Includes a `TransportRouter` for multiplexing, TTL-based expiry, broadcast support, priority queuing, and JSONL file locking with `flock(2)`. 69 tests, full serde support.
+A Rust library providing a unified `Transport` trait and three concrete implementations (in-memory, stdio, file-based) for routing structured `Envelope` messages between shell instances. Includes a `TransportRouter` for multiplexing, TTL and priority fields, broadcast support, and JSONL file locking with `flock(2)`. Full serde support.
 
 ---
 
@@ -43,7 +43,7 @@ Every message is an `Envelope` — a self-contained JSON-serializable unit with 
 
 ```toml
 [dependencies]
-lau-shell-transport = "0.1.0"
+lau-shell-transport = "0.2"
 ```
 
 ```sh
@@ -121,7 +121,7 @@ transport.send(&envelope).unwrap();
 // Receive (reads new lines since last cursor position with shared flock)
 let msg = transport.receive().unwrap();
 
-// Poll with timeout (50ms intervals)
+// Poll with timeout (up to 50ms intervals)
 let msg = transport.poll(5000).unwrap();
 ```
 
@@ -193,15 +193,26 @@ Thread-safe in-memory queues. Extras: `inject()`, `drain_outbox()`, `peek_inbox(
 
 ### `StdioTransport`
 
-Length-prefixed binary framing over `Read + Write`. Frame format: `[4-byte LE u32 length][JSON bytes]`.
+Length-prefixed binary framing over `Read + Write`. Frame format: `[4-byte LE u32 length][JSON bytes]`. Reads block, and `poll()` does not support a timeout: it behaves like `receive()`.
 
 ### `FileTransport`
 
-JSONL file transport with `flock(2)` (Unix only). Tracks a byte cursor for incremental reads. `flush_inbox()` advances the cursor to end-of-file. `poll()` loops at 50ms intervals.
+JSONL file transport with `flock(2)` (Unix only). Tracks a byte cursor for incremental reads. `flush_inbox()` advances the cursor past the last complete line. `poll()` loops at up to 50ms intervals.
+
+- A line is delivered only once its newline is there.
+- A line that is not a valid envelope, not UTF-8, or too long is skipped, and `receive()` returns one `Err` for it. Call again for the next message.
+- If the inbox gets shorter than the cursor, `receive()` returns one `Err` and starts again from the beginning.
+- The cursor is not saved to disk. A restarted process sees the old messages again. Save `cursor_pos()` and restore it with `set_cursor()` if that matters.
+
+### Limits
+
+One message is at most `MAX_MESSAGE_BYTES` (16 MiB) of JSON. `FileTransport` and `StdioTransport` refuse longer ones, both when sending and when receiving.
 
 ### `TransportRouter`
 
 `register(id, transport)`, `unregister(id)`, `route(envelope)`, `receive_any(timeout_ms)`, `connected_shells()`, `len()`, `is_empty()`.
+
+`receive_any()` skips closed transports. It checks the others in no fixed order, so it does not honour message priority. A `StdioTransport` in the router makes it block on that transport.
 
 ### `TransportError`
 
@@ -216,7 +227,7 @@ Variants: `Io(String)`, `Serialization(String)`, `Disconnected`, `Timeout`, `Fil
 The `TransportRouter` maintains a `HashMap<String, Box<dyn Transport>>`. When `route()` is called:
 
 - **Direct message** (`to_shell != "*"`): Looks up the transport by shell ID and calls `send()`. Returns `Err` if no transport is registered for that shell.
-- **Broadcast** (`to_shell == "*"`): Iterates all transports, sending to every connected transport except the one matching `from_shell`.
+- **Broadcast** (`to_shell == "*"`): Iterates all transports, sending to every connected transport except the one matching `from_shell`. If some fail, the rest still get the message and the error names the ones that failed.
 
 ### Stdio Framing
 
@@ -229,7 +240,7 @@ Messages are encoded as length-prefixed frames:
 └──────────────┴────────────────────┘
 ```
 
-Reading uses `read_exact` for the 4-byte header, then `read_exact` for the payload. `UnexpectedEof` is treated as a clean stream close.
+Reading uses `read_exact` for the 4-byte header, then `read_exact` for the payload. A stream that ends between frames is a clean close. One that ends inside a frame is an error.
 
 ### File Transport Concurrency
 
@@ -241,7 +252,7 @@ The cursor is tracked in a `Mutex<u64>` so multiple `receive()` calls don't re-r
 
 ### TTL Expiry
 
-`Envelope::is_expired()` compares `timestamp + ttl` against the current time. Expired envelopes are **not automatically filtered** — the caller is responsible for checking. This keeps the transport layer simple and composable.
+`Envelope::is_expired()` compares `timestamp + ttl` against the current time. Expired envelopes are **not automatically filtered** — the caller is responsible for checking. This keeps the transport layer simple and composable. `MemoryTransport` delivers in arrival order, whatever the priority or TTL.
 
 ---
 
@@ -275,7 +286,7 @@ The cursor tracks bytes read from the inbox file. After each `receive()`:
 cursor_new = cursor_old + len(json_line) + 1  // +1 for newline
 ```
 
-This ensures each line is read exactly once, even across multiple `receive()` calls.
+Within one process each complete line is read once, even across multiple `receive()` calls. Writers should hold the `flock` while they write, as `send()` does.
 
 ---
 

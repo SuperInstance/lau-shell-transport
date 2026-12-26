@@ -41,9 +41,16 @@ mod tests {
 
     #[test]
     fn display_variants() {
-        assert!(TransportError::Io("broken".into()).to_string().contains("broken"));
-        assert!(TransportError::Serialization("bad json".into()).to_string().contains("bad json"));
-        assert_eq!(TransportError::Disconnected.to_string(), "transport disconnected");
+        assert!(TransportError::Io("broken".into())
+            .to_string()
+            .contains("broken"));
+        assert!(TransportError::Serialization("bad json".into())
+            .to_string()
+            .contains("bad json"));
+        assert_eq!(
+            TransportError::Disconnected.to_string(),
+            "transport disconnected"
+        );
         assert_eq!(TransportError::Timeout.to_string(), "operation timed out");
     }
 
